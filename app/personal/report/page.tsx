@@ -2,17 +2,15 @@
 
 import { useState, useEffect, useCallback } from 'react'
 import { useRouter } from 'next/navigation'
-import Link from 'next/link'
-import { supabase, type PersonalLabel, type PersonalExpense } from '@/lib/supabase'
+import { supabase, type PersonalLabel, type PersonalExpense, type PersonalGoal } from '@/lib/supabase'
+import { formatMoney, splitTotals, savingLabelIds, goalProgress, isSaving } from '@/lib/goals'
+import GoalProgressList from '@/components/GoalProgressList'
+import { THEME_DEFAULTS, PERSONAL_THEME_KEY, readCachedTheme, claimThemeCache, syncPersonalTheme } from '@/lib/themeStore'
 import { format, subMonths, addMonths } from 'date-fns'
-import { ArrowLeft, ChevronLeft, ChevronRight } from 'lucide-react'
-import LoadingSpinner from '@/components/LoadingSpinner'
+import { ChevronLeft, ChevronRight, Tag, TrendingUp, TrendingDown, PieChart, PiggyBank } from 'lucide-react'
 import { getContrastColors } from '@/lib/theme'
-import GlobalProfileHeader from '@/components/GlobalProfileHeader'
+import { ThemeCard, Panel, lightInput, TopBar, NavPill, PageTitle, Stat, SectionHeader, themePageStyle } from '@/components/LightUI'
 
-function formatMoney(n: number) {
-  return new Intl.NumberFormat('vi-VN').format(Math.round(n)) + 'đ'
-}
 
 type LabelSummary = {
   label: PersonalLabel | null
@@ -35,14 +33,15 @@ export default function PersonalReportPage() {
   const [customTo, setCustomTo] = useState('')
   const [isCustom, setIsCustom] = useState(false)
   const [expenses, setExpenses] = useState<PersonalExpense[]>([])
-  const [labelSummaries, setLabelSummaries] = useState<LabelSummary[]>([])
+  const [labels, setLabels] = useState<PersonalLabel[]>([])
+  const [goals, setGoals] = useState<PersonalGoal[]>([])
   const [personalName, setPersonalName] = useState('Sổ cá nhân')
   const [themeColor, setThemeColor] = useState('#059669')
   const [avatar, setAvatar] = useState('')
   const [displayName, setDisplayName] = useState('User')
 
   useEffect(() => {
-    const savedColor = localStorage.getItem('spendly_personal_theme')
+    const savedColor = readCachedTheme(PERSONAL_THEME_KEY)
     if (savedColor) setThemeColor(savedColor)
     const savedName = localStorage.getItem('spendly_personal_name')
     if (savedName) setPersonalName(savedName)
@@ -63,199 +62,285 @@ export default function PersonalReportPage() {
 
   const fetchData = useCallback(async () => {
     setLoading(true)
-    const { data: { user } } = await supabase.auth.getUser()
+    const { data: { session } } = await supabase.auth.getSession()
+    const user = session?.user
     if (!user) { router.push('/'); return }
+    if (!claimThemeCache(user.id)) setThemeColor(THEME_DEFAULTS.personal)
 
-    const { data: profile } = await supabase.from('profiles').select('display_name, avatar_url').eq('id', user.id).single()
+    const { data: profile } = await supabase.from('profiles').select('display_name, avatar_url, personal_theme').eq('id', user.id).single()
     if (profile) {
       setDisplayName(profile.display_name || user.email?.split('@')[0] || 'User')
       setAvatar(profile.avatar_url || '')
     }
+    syncPersonalTheme(user.id, profile?.personal_theme, setThemeColor)
 
     const { from, to } = getRange()
-    const { data } = await supabase
-      .from('personal_expenses')
-      .select('*, label:personal_labels(*)')
-      .gte('date', from)
-      .lte('date', to)
-      .order('date', { ascending: false })
+    const [{ data }, { data: labelData }, { data: goalData }] = await Promise.all([
+      supabase
+        .from('personal_expenses')
+        .select('*, label:personal_labels(*)')
+        .gte('date', from)
+        .lte('date', to)
+        .order('date', { ascending: false }),
+      supabase.from('personal_labels').select('*'),
+      supabase.from('personal_goals').select('*'),
+    ])
     const list = (data as PersonalExpense[]) ?? []
     setExpenses(list)
-
-    // Build label summaries (expenses only)
-    const map = new Map<string, LabelSummary>()
-    list.filter(e => e.type !== 'income').forEach(exp => {
-      const key = exp.label_id ?? '__none__'
-      if (!map.has(key)) map.set(key, { label: exp.label ?? null, total: 0, count: 0 })
-      const s = map.get(key)!
-      s.total += exp.amount
-      s.count++
-    })
-    setLabelSummaries(Array.from(map.values()).sort((a, b) => b.total - a.total))
+    setLabels((labelData as PersonalLabel[]) ?? [])
+    setGoals((goalData as PersonalGoal[]) ?? [])
     setLoading(false)
   }, [getRange, router])
 
   useEffect(() => { fetchData() }, [fetchData])
 
-  const totalExpense = expenses.filter(e => e.type !== 'income').reduce((s, e) => s + e.amount, 0)
-  const totalIncome = expenses.filter(e => e.type === 'income').reduce((s, e) => s + e.amount, 0)
-  const netTotal = totalIncome - totalExpense
   const { from, to } = getRange()
-  const cc = getContrastColors(themeColor)
+
+  // Thu vào / Chi tiêu / Tích luỹ (tích luỹ = khoản của nhãn có mục tiêu tích luỹ)
+  const savingIds = savingLabelIds(goals)
+  const totals = splitTotals(expenses, savingIds)
+  const totalIncome = totals.income
+  const totalExpense = totals.spending
+  const netTotal = totals.net
+  const hasSaving = savingIds.size > 0 || totals.saving > 0
+
+  // Cơ cấu chi tiêu: chỉ các khoản chi tiêu (không gồm tích luỹ), theo nhãn
+  const summaryMap = new Map<string, LabelSummary>()
+  for (const exp of expenses) {
+    if (exp.type === 'income' || isSaving(exp, savingIds)) continue
+    const key = exp.label_id ?? '__none__'
+    if (!summaryMap.has(key)) summaryMap.set(key, { label: exp.label ?? null, total: 0, count: 0 })
+    const sm = summaryMap.get(key)!
+    sm.total += exp.amount
+    sm.count++
+  }
+  const labelSummaries = Array.from(summaryMap.values()).sort((a, b) => b.total - a.total)
+  const limitByLabel = new Map(goals.filter(g => g.kind === 'limit').map(g => [g.label_id, g.amount]))
+
+  // Mục tiêu so với thực tế trong kỳ đang xem (chỉ ở chế độ theo tháng, vì mục tiêu đặt theo tháng)
+  const goalItems = goalProgress(goals, labels, expenses, { from, to })
 
   function prevMonth() { setCurrentMonth(m => subMonths(m, 1)) }
   function nextMonth() { setCurrentMonth(m => addMonths(m, 1)) }
 
+  const rangeLabel = `${format(new Date(from), 'dd/MM/yyyy')} – ${format(new Date(to), 'dd/MM/yyyy')}`
+
   return (
-    <main className="max-w-md mx-auto min-h-screen bg-gray-50 pb-10">
-      {/* Header */}
-      <div className="px-4 pt-6 pb-4" style={{ backgroundColor: themeColor }}>
-        <GlobalProfileHeader textColor={cc.text} />
-        <div className="flex items-center gap-3 mb-4">
-          <Link href="/personal" style={{ color: cc.muted }}>
-            <ArrowLeft size={22} />
-          </Link>
-          <h1 className="font-bold text-lg flex-1 truncate" style={{ color: cc.text }}>
-            Báo cáo: {personalName}
-          </h1>
-        </div>
+    <div className="min-h-screen overflow-x-clip text-slate-900" style={themePageStyle(themeColor)}>
 
-        {/* Mode toggle */}
-        <div className="flex rounded-xl p-1 mb-3" style={{ backgroundColor: cc.iconBg }}>
-          <button onClick={() => setIsCustom(false)}
-            className="flex-1 py-1.5 rounded-lg text-sm font-medium transition-colors"
-            style={!isCustom ? { backgroundColor: '#fff', color: themeColor } : { color: cc.text }}>
-            Theo tháng
-          </button>
-          <button onClick={() => setIsCustom(true)}
-            className="flex-1 py-1.5 rounded-lg text-sm font-medium transition-colors"
-            style={isCustom ? { backgroundColor: '#fff', color: themeColor } : { color: cc.text }}>
-            Tùy chỉnh
-          </button>
-        </div>
+      <div className="relative z-10 mx-auto max-w-3xl px-5 pb-24 sm:px-8">
+        <TopBar backHref="/personal">
+          <NavPill href="/personal/labels" label="Nhãn"><Tag size={16} /></NavPill>
+        </TopBar>
 
-        {!isCustom ? (
-          <div className="flex items-center justify-between rounded-xl px-3 py-2" style={{ backgroundColor: cc.iconBg }}>
-            <button onClick={prevMonth} style={{ color: cc.text }} className="p-1"><ChevronLeft size={20} /></button>
-            <div className="flex flex-col items-center">
-              <span className="font-semibold text-sm" style={{ color: cc.text }}>
-                Tháng {format(currentMonth, 'MM/yyyy')}
-              </span>
-              <span className="text-[10px] opacity-70" style={{ color: cc.text }}>
-                {format(new Date(currentMonth.getFullYear(), currentMonth.getMonth(), 10), 'dd/MM')} → {format(new Date(currentMonth.getFullYear(), currentMonth.getMonth() + 1, 9), 'dd/MM/yyyy')}
-              </span>
-            </div>
-            <button onClick={nextMonth} style={{ color: cc.text }} className="p-1"><ChevronRight size={20} /></button>
+        <PageTitle
+          eyebrow="Báo cáo"
+          dotColor={themeColor}
+          title={personalName}
+          subtitle={rangeLabel}
+        />
+
+        {/* ── Chọn kỳ ── */}
+        <Panel theme={themeColor} className="p-5 sm:p-6">
+          <div className="flex rounded-full border border-slate-200 bg-slate-50 p-1">
+            {([false, true] as const).map(custom => (
+              <button key={String(custom)} onClick={() => setIsCustom(custom)}
+                className={`flex-1 rounded-full py-2 text-sm font-semibold transition-colors ${
+                  isCustom === custom ? 'bg-slate-900 text-white' : 'text-slate-500 hover:text-slate-900'
+                }`}>
+                {custom ? 'Tuỳ chỉnh' : 'Theo tháng'}
+              </button>
+            ))}
           </div>
-        ) : (
-          <div className="flex gap-2">
-            <div className="flex-1">
-              <p className="text-[10px] font-medium mb-0.5" style={{ color: cc.muted }}>Từ ngày</p>
-              <input type="date" value={customFrom} onChange={e => setCustomFrom(e.target.value)}
-                className="w-full text-xs px-2 py-1.5 rounded-lg outline-none [color-scheme:dark]"
-                style={{ backgroundColor: cc.iconBg, color: cc.text }} />
-            </div>
-            <div className="flex-1">
-              <p className="text-[10px] font-medium mb-0.5" style={{ color: cc.muted }}>Đến ngày</p>
-              <input type="date" value={customTo} onChange={e => setCustomTo(e.target.value)}
-                className="w-full text-xs px-2 py-1.5 rounded-lg outline-none [color-scheme:dark]"
-                style={{ backgroundColor: cc.iconBg, color: cc.text }} />
-            </div>
-          </div>
-        )}
-      </div>
 
-      {loading ? <LoadingSpinner message="Đang tải báo cáo..." /> : (
-        <div className="px-4 py-5 space-y-5">
-          {/* Summary card */}
-          <div className="bg-white rounded-2xl border border-gray-100 p-5 shadow-sm">
-            <p className="text-xs text-gray-400 mb-4 text-center">
-              {format(new Date(from), 'dd/MM/yyyy')} → {format(new Date(to), 'dd/MM/yyyy')}
-            </p>
-            <div className="grid grid-cols-2 gap-4 text-center mb-4">
-              <div>
-                <p className="text-[10px] text-gray-500 mb-1 font-bold uppercase tracking-wider">Tổng thu</p>
-                <p className="text-xl font-black text-emerald-600">+{formatMoney(totalIncome)}</p>
+          {!isCustom ? (
+            <div className="mt-4 flex items-center justify-between gap-3">
+              <button onClick={prevMonth} aria-label="Tháng trước"
+                className="grid h-10 w-10 shrink-0 place-items-center rounded-full border border-slate-200 text-slate-700 transition-colors hover:bg-slate-100">
+                <ChevronLeft size={18} />
+              </button>
+              <div className="min-w-0 text-center">
+                <p className="text-lg font-bold">Tháng {format(currentMonth, 'MM/yyyy')}</p>
+                <p className="text-xs text-slate-500">
+                  {format(new Date(currentMonth.getFullYear(), currentMonth.getMonth(), 10), 'dd/MM')} – {format(new Date(currentMonth.getFullYear(), currentMonth.getMonth() + 1, 9), 'dd/MM/yyyy')}
+                </p>
               </div>
-              <div>
-                <p className="text-[10px] text-gray-500 mb-1 font-bold uppercase tracking-wider">Tổng chi</p>
-                <p className="text-xl font-black text-red-500">-{formatMoney(totalExpense)}</p>
-              </div>
+              <button onClick={nextMonth} aria-label="Tháng sau"
+                className="grid h-10 w-10 shrink-0 place-items-center rounded-full border border-slate-200 text-slate-700 transition-colors hover:bg-slate-100">
+                <ChevronRight size={18} />
+              </button>
             </div>
-            <div className="pt-4 border-t border-gray-100 flex items-center justify-between">
-              <p className="text-xs text-gray-500 font-bold uppercase tracking-wider">Số dư</p>
-              <p className={`text-2xl font-black ${netTotal >= 0 ? 'text-emerald-600' : 'text-red-500'}`}>
+          ) : (
+            <div className="mt-4 grid grid-cols-2 gap-3">
+              <label className="min-w-0">
+                <span className="mb-1.5 block text-xs font-semibold uppercase tracking-[0.16em] text-slate-500">Từ ngày</span>
+                <input type="date" value={customFrom} onChange={e => setCustomFrom(e.target.value)}
+                  className={`${lightInput} !py-2.5 !text-sm`} />
+              </label>
+              <label className="min-w-0">
+                <span className="mb-1.5 block text-xs font-semibold uppercase tracking-[0.16em] text-slate-500">Đến ngày</span>
+                <input type="date" value={customTo} onChange={e => setCustomTo(e.target.value)}
+                  className={`${lightInput} !py-2.5 !text-sm`} />
+              </label>
+            </div>
+          )}
+        </Panel>
+
+        {/* ── Tổng kết ── */}
+        <ThemeCard theme={themeColor} className="mt-6">
+          <div className="p-6 sm:p-8">
+            <p className="text-xs font-semibold uppercase tracking-[0.2em] text-[var(--on-theme-muted)]">Số dư</p>
+            {loading ? (
+              <div className="mt-3 h-12 w-56 animate-pulse rounded-xl bg-[var(--on-theme-soft)]" />
+            ) : (
+              <p className={`mt-2 truncate text-4xl font-extrabold tabular-nums tracking-[-0.03em] sm:text-5xl`}>
                 {netTotal >= 0 ? '+' : ''}{formatMoney(netTotal)}
               </p>
+            )}
+            {/* Số dư = Tổng thu − Chi tiêu − Tích luỹ */}
+            <div className={`mt-6 grid grid-cols-2 gap-3 ${hasSaving ? 'sm:grid-cols-3' : ''}`}>
+              <Stat label="Tổng thu" value={`+${formatMoney(totalIncome)}`} tone="text-emerald-600" loading={loading}>
+                <TrendingUp size={15} />
+              </Stat>
+              <Stat label="Chi tiêu" value={`-${formatMoney(totalExpense)}`} tone="text-rose-600" loading={loading}>
+                <TrendingDown size={15} />
+              </Stat>
+              {hasSaving && (
+                <div className="col-span-2 sm:col-span-1">
+                  <Stat label="Tích luỹ" value={`-${formatMoney(totals.saving)}`} tone="text-sky-600" loading={loading}>
+                    <PiggyBank size={15} />
+                  </Stat>
+                </div>
+              )}
             </div>
+            {hasSaving && !loading && totalIncome > 0 && (
+              <p className="mt-3 text-xs text-[var(--on-theme-muted)]">
+                Tỉ lệ tích luỹ: <b className="font-bold">{Math.round((totals.saving / totalIncome) * 100)}%</b> thu nhập
+              </p>
+            )}
           </div>
+        </ThemeCard>
 
-          {/* Label breakdown */}
-          {labelSummaries.length > 0 && (
-            <div className="bg-white rounded-2xl border border-gray-100 p-5 shadow-sm">
-              <h2 className="text-sm font-bold text-gray-900 mb-4">Cơ cấu chi tiêu</h2>
-              <div className="space-y-3">
-                {labelSummaries.map((s, i) => {
-                  const pct = totalExpense > 0 ? (s.total / totalExpense) * 100 : 0
-                  const color = s.label?.color ?? '#9ca3af'
-                  const name = s.label?.name ?? 'Không có label'
-                  return (
-                    <div key={i}>
-                      <div className="flex justify-between items-center mb-1">
-                        <div className="flex items-center gap-2">
-                          <span className="w-2.5 h-2.5 rounded-full inline-block" style={{ backgroundColor: color }} />
-                          <span className="text-sm text-gray-700">{name}</span>
-                          <span className="text-xs text-gray-400">({s.count})</span>
+        {/* ── Mục tiêu so với thực tế (theo tháng) ── */}
+        {!isCustom && (
+          <GoalProgressList
+            theme={themeColor}
+            className="mt-6"
+            title="Mục tiêu"
+            periodLabel={`Tháng ${format(currentMonth, 'MM/yyyy')}`}
+            items={goalItems}
+            income={totalIncome}
+            loading={loading}
+          />
+        )}
+
+        {!loading && expenses.length === 0 ? (
+          <Panel theme={themeColor} className="mt-6 flex flex-col items-center px-6 py-16 text-center">
+            <span className="grid h-14 w-14 place-items-center rounded-2xl border border-slate-200 text-slate-500">
+              <PieChart size={24} />
+            </span>
+            <p className="mt-4 font-semibold">Không có dữ liệu trong kỳ này</p>
+            <p className="mt-1 text-sm text-slate-500">Chọn kỳ khác hoặc thêm giao dịch ở Sổ cá nhân.</p>
+          </Panel>
+        ) : (
+          <>
+            {/* ── Cơ cấu chi tiêu ── */}
+            {(loading || labelSummaries.length > 0) && (
+              <Panel theme={themeColor} className="mt-6 overflow-hidden">
+                <SectionHeader title="Cơ cấu chi tiêu" right={!loading ? formatMoney(totalExpense) : undefined} />
+                <div className="space-y-5 p-5 sm:p-6">
+                  {loading
+                    ? [0, 1, 2].map(i => (
+                        <div key={i} className="space-y-2">
+                          <div className="h-3.5 w-1/3 animate-pulse rounded bg-slate-100" />
+                          <div className="h-2 w-full animate-pulse rounded-full bg-slate-50" />
                         </div>
-                        <span className="text-sm font-bold text-gray-900">{formatMoney(s.total)}</span>
-                      </div>
-                      <div className="w-full bg-gray-100 rounded-full h-2">
-                        <div className="h-2 rounded-full transition-all"
-                          style={{ width: `${pct}%`, backgroundColor: color }} />
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
-            </div>
-          )}
+                      ))
+                    : labelSummaries.map((s, i) => {
+                        const pct = totalExpense > 0 ? (s.total / totalExpense) * 100 : 0
+                        const color = s.label?.color ?? '#9ca3af'
+                        const name = s.label?.name ?? 'Không có nhãn'
+                        return (
+                          <div key={i}>
+                            <div className="mb-2 flex items-center justify-between gap-3">
+                              <div className="flex min-w-0 items-center gap-2">
+                                <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ backgroundColor: color }} />
+                                <span className="truncate text-sm font-semibold">{name}</span>
+                                <span className="shrink-0 text-xs text-slate-400">{s.count} khoản</span>
+                              </div>
+                              <div className="shrink-0 text-right">
+                                <span className="text-sm font-bold tabular-nums">{formatMoney(s.total)}</span>
+                                <span className="ml-2 text-xs tabular-nums text-slate-500">{pct.toFixed(0)}%</span>
+                                {/* Nhãn có giới hạn chi (chế độ theo tháng): so với giới hạn */}
+                                {!isCustom && s.label && limitByLabel.has(s.label.id) && (() => {
+                                  const limit = limitByLabel.get(s.label!.id)!
+                                  return (
+                                    <span className={`block text-[11px] tabular-nums ${s.total > limit ? 'text-rose-600' : 'text-slate-500'}`}>
+                                      giới hạn {formatMoney(limit)}
+                                    </span>
+                                  )
+                                })()}
+                              </div>
+                            </div>
+                            <div className="h-2 w-full rounded-full bg-slate-100">
+                              <div className="h-2 rounded-full transition-all duration-500"
+                                style={{ width: `${pct}%`, backgroundColor: color }} />
+                            </div>
+                          </div>
+                        )
+                      })}
+                </div>
+              </Panel>
+            )}
 
-          {/* Top expenses */}
-          {expenses.length > 0 && (
-            <div>
-              <h2 className="text-xs font-bold text-gray-400 mb-3 px-1 uppercase tracking-widest">Chi tiết</h2>
-              <div className="space-y-2">
-                {expenses.map(exp => (
-                  <div key={exp.id} className="bg-white rounded-xl border border-gray-100 p-3 flex items-center gap-3 shadow-sm">
-                    <div className="flex-1">
-                      <div className="flex items-center gap-1.5 mb-0.5">
-                        {exp.label && (
-                          <span className="text-[10px] px-1.5 py-0.5 rounded-full font-medium text-white"
-                            style={{ backgroundColor: exp.label.color }}>
-                            {exp.label.name}
-                          </span>
-                        )}
-                        <span className="text-[10px] text-gray-400">{format(new Date(exp.date), 'dd/MM')}</span>
+            {/* ── Chi tiết ── */}
+            <Panel theme={themeColor} className="mt-6 overflow-hidden">
+              <SectionHeader title="Chi tiết" right={!loading ? `${expenses.length} khoản` : undefined} />
+              {loading ? (
+                <div className="divide-y divide-slate-100">
+                  {[0, 1, 2].map(i => (
+                    <div key={i} className="flex items-center gap-3 px-5 py-4">
+                      <div className="flex-1 space-y-2">
+                        <div className="h-3.5 w-2/5 animate-pulse rounded bg-slate-100" />
+                        <div className="h-3 w-1/4 animate-pulse rounded bg-slate-50" />
                       </div>
-                      <p className="text-sm text-gray-800">{exp.description}</p>
+                      <div className="h-4 w-20 animate-pulse rounded bg-slate-100" />
                     </div>
-                    <span className={`font-bold text-sm ${exp.type === 'income' ? 'text-emerald-600' : 'text-gray-900'}`}>
-                      {exp.type === 'income' ? '+' : '-'}{formatMoney(exp.amount)}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {expenses.length === 0 && (
-            <div className="text-center py-16 text-gray-400">
-              <p className="text-4xl mb-3">📊</p>
-              <p className="text-sm">Không có dữ liệu trong kỳ này</p>
-            </div>
-          )}
-        </div>
-      )}
-    </main>
+                  ))}
+                </div>
+              ) : (
+                <ul className="divide-y divide-slate-100">
+                  {expenses.map(exp => {
+                    const income = exp.type === 'income'
+                    const saving = isSaving(exp, savingIds)
+                    return (
+                      <li key={exp.id} className="flex items-start gap-3 px-5 py-3.5 sm:px-6">
+                        <div className="min-w-0 flex-1">
+                          <p className="line-clamp-2 text-sm font-semibold [overflow-wrap:anywhere]">{exp.description}</p>
+                          <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                            <span>{format(new Date(exp.date), 'dd/MM')}</span>
+                            {exp.label && (
+                              <span className="max-w-[10rem] truncate rounded-full px-2 py-0.5 text-[11px] font-semibold"
+                                style={{ backgroundColor: exp.label.color, color: getContrastColors(exp.label.color).text }}>
+                                {exp.label.name}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        <span title={saving ? 'Tích luỹ' : undefined}
+                          className={`shrink-0 text-sm font-bold tabular-nums ${income ? 'text-emerald-600' : saving ? 'text-sky-600' : ''}`}>
+                          {income ? '+' : '-'}{formatMoney(exp.amount)}
+                        </span>
+                      </li>
+                    )
+                  })}
+                </ul>
+              )}
+            </Panel>
+          </>
+        )}
+      </div>
+    </div>
   )
 }
+

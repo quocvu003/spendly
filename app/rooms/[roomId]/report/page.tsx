@@ -4,6 +4,8 @@ import { useEffect, useState, useCallback } from 'react'
 import { useRouter, useParams } from 'next/navigation'
 import Link from 'next/link'
 import { supabase, type Settlement, type Transaction } from '@/lib/supabase'
+import { THEME_DEFAULTS, roomThemeKey, readCachedTheme, claimThemeCache, syncRoomTheme } from '@/lib/themeStore'
+import { authFetch } from '@/lib/authFetch'
 import { format } from 'date-fns'
 import { ArrowLeft, History, FileText, ChevronRight, Calculator, User, ArrowRight } from 'lucide-react'
 import LoadingSpinner from '@/components/LoadingSpinner'
@@ -26,7 +28,7 @@ export default function ReportPage() {
   const [themeColor, setThemeColor] = useState('#4f46e5')
 
   useEffect(() => {
-    const saved = localStorage.getItem(`spendly_room_theme_${roomId}`)
+    const saved = readCachedTheme(roomThemeKey(roomId))
     if (saved) setThemeColor(saved)
   }, [roomId])
   
@@ -39,21 +41,34 @@ export default function ReportPage() {
 
   const load = useCallback(async () => {
     setLoading(true)
-    // Auth, room, settlements and user names run in parallel.
-    const [{ data: { user } }, { data: roomData }, { data: settleData }, names] = await Promise.all([
-      supabase.auth.getUser(),
-      supabase.from('rooms').select('name').eq('id', roomId).single(),
-      supabase.from('settlements').select('*').eq('room_id', roomId).order('created_at', { ascending: false }),
-      fetch(`/api/room-users?roomId=${roomId}`)
-        .then(res => (res.ok ? res.json() : null))
-        .catch(e => { console.error('Failed to load names', e); return null }),
-    ])
+    const { data: { session } } = await supabase.auth.getSession()
+    const user = session?.user
     if (!user) { router.push('/'); return }
+    if (!claimThemeCache(user.id)) setThemeColor(THEME_DEFAULTS.room)
 
-    if (roomData) setRoomName(roomData.name)
+    const [{ data: roomData }, { data: settleData }] = await Promise.all([
+      // Kèm màu phòng của chính mình (RLS chỉ trả về dòng của người đang đăng nhập)
+      supabase.from('rooms').select('name, user_room_themes(color)').eq('id', roomId).single(),
+      supabase.from('settlements').select('*').eq('room_id', roomId).order('created_at', { ascending: false }),
+    ])
+
+    if (roomData) {
+      setRoomName(roomData.name)
+      syncRoomTheme(user.id, roomId, (roomData.user_room_themes as { color: string }[] | null)?.[0]?.color, setThemeColor)
+    }
     if (settleData) setSettlementsList(settleData as Settlement[])
-    if (names?.userMap) setUserNames(names.userMap)
-    if (names?.avatarMap) setUserAvatars(names.avatarMap)
+
+    // Fetch user names for mapping
+    try {
+      const res = await authFetch(`/api/room-users?roomId=${roomId}`)
+      if (res.ok) {
+        const { userMap, avatarMap } = await res.json()
+        if (userMap) setUserNames(userMap)
+        if (avatarMap) setUserAvatars(avatarMap)
+      }
+    } catch (e) {
+      console.error('Failed to load names', e)
+    }
 
     setLoading(false)
   }, [roomId, router])
