@@ -3,6 +3,7 @@
 import { useState, useEffect } from 'react'
 import { X, Check, Camera } from 'lucide-react'
 import { supabase } from '@/lib/supabase'
+import { resizeImageToDataUrl } from '@/lib/image'
 
 interface ProfileSettingsModalProps {
   onClose: () => void
@@ -94,12 +95,16 @@ export default function ProfileSettingsModal({ onClose, themeColor = '#6c7ee1', 
               type="file"
               accept="image/*"
               className="hidden"
-              onChange={e => {
-                const file = e.target.files?.[0]
-                if (file) {
-                  const reader = new FileReader()
-                  reader.onload = ev => setEditAvatar(ev.target?.result as string)
-                  reader.readAsDataURL(file)
+              onChange={async e => {
+                const input = e.target
+                const file = input.files?.[0]
+                input.value = '' // lets the user pick the same file again
+                if (!file) return
+                try {
+                  // Shrink first: the data URL is stored in profiles and sent to every room member.
+                  setEditAvatar(await resizeImageToDataUrl(file))
+                } catch (err) {
+                  console.error('Avatar resize error:', err)
                 }
               }}
             />
