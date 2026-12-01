@@ -46,10 +46,14 @@ export default function ReportPage() {
     if (!user) { router.push('/'); return }
     if (!claimThemeCache(user.id)) setThemeColor(THEME_DEFAULTS.room)
 
-    const [{ data: roomData }, { data: settleData }] = await Promise.all([
+    const [{ data: roomData }, { data: settleData }, names] = await Promise.all([
       // Kèm màu phòng của chính mình (RLS chỉ trả về dòng của người đang đăng nhập)
       supabase.from('rooms').select('name, user_room_themes(color)').eq('id', roomId).single(),
       supabase.from('settlements').select('*').eq('room_id', roomId).order('created_at', { ascending: false }),
+      // User names run in parallel with the two queries above
+      authFetch(`/api/room-users?roomId=${roomId}`)
+        .then(res => (res.ok ? res.json() : null))
+        .catch(e => { console.error('Failed to load names', e); return null }),
     ])
 
     if (roomData) {
@@ -58,17 +62,8 @@ export default function ReportPage() {
     }
     if (settleData) setSettlementsList(settleData as Settlement[])
 
-    // Fetch user names for mapping
-    try {
-      const res = await authFetch(`/api/room-users?roomId=${roomId}`)
-      if (res.ok) {
-        const { userMap, avatarMap } = await res.json()
-        if (userMap) setUserNames(userMap)
-        if (avatarMap) setUserAvatars(avatarMap)
-      }
-    } catch (e) {
-      console.error('Failed to load names', e)
-    }
+    if (names?.userMap) setUserNames(names.userMap)
+    if (names?.avatarMap) setUserAvatars(names.avatarMap)
 
     setLoading(false)
   }, [roomId, router])
