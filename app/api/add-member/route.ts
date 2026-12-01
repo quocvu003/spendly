@@ -22,10 +22,25 @@ export async function POST(request: Request) {
 
   // Look up user by synthetic email
   const syntheticEmail = `${username.toLowerCase().trim().replace(/\s+/g, '')}@spendly.com`
-  const { data: { users }, error } = await adminClient.auth.admin.listUsers()
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 })
-
-  const user = users.find(u => u.email === syntheticEmail)
+  // Fast path: profiles.username -> id, then one getUserById to confirm the email matches.
+  // Falls back to the full listUsers scan when the profile is missing or does not match
+  // (e.g. usernames with inner spaces are stored with the spaces in profiles).
+  let user: { id: string } | undefined
+  const normalized = syntheticEmail.replace(/@spendly\.com$/, '')
+  const { data: profile } = await adminClient
+    .from('profiles')
+    .select('id')
+    .eq('username', normalized)
+    .maybeSingle() as { data: { id: string } | null }
+  if (profile?.id) {
+    const { data: found } = await adminClient.auth.admin.getUserById(profile.id)
+    if (found?.user?.email === syntheticEmail) user = found.user
+  }
+  if (!user) {
+    const { data: { users }, error } = await adminClient.auth.admin.listUsers()
+    if (error) return NextResponse.json({ error: error.message }, { status: 500 })
+    user = users.find(u => u.email === syntheticEmail)
+  }
   if (!user) {
     return NextResponse.json({ error: 'Không tìm thấy tài khoản với username này' }, { status: 404 })
   }

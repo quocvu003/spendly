@@ -39,28 +39,21 @@ export default function ReportPage() {
 
   const load = useCallback(async () => {
     setLoading(true)
-    const { data: { user } } = await supabase.auth.getUser()
-    if (!user) { router.push('/'); return }
-
-    const [{ data: roomData }, { data: settleData }] = await Promise.all([
+    // Auth, room, settlements and user names run in parallel.
+    const [{ data: { user } }, { data: roomData }, { data: settleData }, names] = await Promise.all([
+      supabase.auth.getUser(),
       supabase.from('rooms').select('name').eq('id', roomId).single(),
       supabase.from('settlements').select('*').eq('room_id', roomId).order('created_at', { ascending: false }),
+      fetch(`/api/room-users?roomId=${roomId}`)
+        .then(res => (res.ok ? res.json() : null))
+        .catch(e => { console.error('Failed to load names', e); return null }),
     ])
+    if (!user) { router.push('/'); return }
 
     if (roomData) setRoomName(roomData.name)
     if (settleData) setSettlementsList(settleData as Settlement[])
-
-    // Fetch user names for mapping
-    try {
-      const res = await fetch(`/api/room-users?roomId=${roomId}`)
-      if (res.ok) {
-        const { userMap, avatarMap } = await res.json()
-        if (userMap) setUserNames(userMap)
-        if (avatarMap) setUserAvatars(avatarMap)
-      }
-    } catch (e) {
-      console.error('Failed to load names', e)
-    }
+    if (names?.userMap) setUserNames(names.userMap)
+    if (names?.avatarMap) setUserAvatars(names.avatarMap)
 
     setLoading(false)
   }, [roomId, router])

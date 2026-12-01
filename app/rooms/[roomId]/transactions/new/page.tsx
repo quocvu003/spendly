@@ -30,25 +30,22 @@ export default function NewTransactionPage() {
 
   useEffect(() => {
     async function load() {
-      const { data: { user } } = await supabase.auth.getUser()
+      // Run auth, members and user names in parallel instead of one after another.
+      const [{ data: { user } }, membersRes, names] = await Promise.all([
+        supabase.auth.getUser(),
+        supabase.from('room_members').select('*').eq('room_id', roomId),
+        fetch(`/api/room-users?roomId=${roomId}`)
+          .then(res => (res.ok ? res.json() : null))
+          .catch(e => { console.error(e); return null }),
+      ])
       if (!user) { router.push('/'); return }
       setCurrentUserId(user.id)
 
-      const { data } = await supabase.from('room_members').select('*').eq('room_id', roomId)
-      const memberList = (data as RoomMember[]) ?? []
+      const memberList = (membersRes.data as RoomMember[]) ?? []
       setMembers(memberList)
       // default: all members selected
       setSelectedMembers(memberList.map(m => m.user_id))
-      
-      try {
-        const res = await fetch(`/api/room-users?roomId=${roomId}`)
-        if (res.ok) {
-          const { userMap } = await res.json()
-          setUserNames(userMap || {})
-        }
-      } catch (e) {
-        console.error(e)
-      }
+      if (names) setUserNames(names.userMap || {})
     }
     load()
   }, [roomId, router])

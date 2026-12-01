@@ -62,12 +62,11 @@ function RoomsList() {
       if (!user) { router.push('/'); return }
       setCurrentUserId(user.id)
 
-      const { data: profile } = await supabase
-        .from('profiles').select('display_name').eq('id', user.id).single()
+      const [{ data: profile }, { data: memberOf }] = await Promise.all([
+        supabase.from('profiles').select('display_name').eq('id', user.id).single(),
+        supabase.from('room_members').select('room_id').eq('user_id', user.id),
+      ])
       setDisplayName(profile?.display_name || user.email?.split('@')[0] || 'bạn')
-
-      const { data: memberOf } = await supabase
-        .from('room_members').select('room_id').eq('user_id', user.id)
       const roomIds = (memberOf ?? []).map(m => m.room_id)
 
       const { data } = roomIds.length > 0
