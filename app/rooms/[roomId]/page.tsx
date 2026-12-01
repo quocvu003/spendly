@@ -325,6 +325,27 @@ export default function RoomPage() {
     setShowSettleConfirm(false)
     setSettleLoading(true)
 
+    // Preferred: one atomic database call (supabase-migration-settle-room.sql).
+    // end_date is the user's local date, as before.
+    const { data: settledId, error: rpcError } = await supabase
+      .rpc('settle_room', { p_room_id: roomId, p_end_date: format(new Date(), 'yyyy-MM-dd') })
+
+    if (!rpcError) {
+      if (!settledId) { setSettleLoading(false); return } // nothing pending
+      await load()
+      setTab('transactions')
+      setSettleLoading(false)
+      return
+    }
+    // Any error other than "function not deployed" is real: stop instead of retrying the
+    // old multi-request path, which could create a second settlement.
+    if (rpcError.code !== 'PGRST202' && rpcError.code !== '42883') {
+      setAlertMessage('Lỗi tạo đợt chốt: ' + rpcError.message)
+      setSettleLoading(false)
+      return
+    }
+
+    // Fallback (function not deployed yet): the previous client-side steps.
     const { data: allPendingTx } = await supabase
       .from('transactions')
       .select('id, date, amount')
