@@ -201,24 +201,38 @@ export default function RoomPage() {
   const loadSettleData = useCallback(async (currentMembers: RoomMember[], currentUserNames: Record<string, string>, uid: string) => {
     setSettleLoading(true)
 
-    const { data: allPendingTx } = await supabase
-      .from('transactions')
-      .select('*, splits:transaction_splits(*)')
-      .eq('room_id', roomId)
-      .is('settlement_id', null)
-      .order('date', { ascending: false })
-
-    const pendingTx = (allPendingTx as any[]) ?? []
-
     const balanceMap: Record<string, { totalPaid: number; totalOwed: number }> = {}
     currentMembers.forEach(m => { balanceMap[m.user_id] = { totalPaid: 0, totalOwed: 0 } })
 
-    pendingTx.forEach((tx: any) => {
-      if (balanceMap[tx.paid_by]) balanceMap[tx.paid_by].totalPaid += tx.amount
-      tx.splits?.forEach((s: any) => {
-        if (balanceMap[s.user_id]) balanceMap[s.user_id].totalOwed += s.amount
+    // Preferred: one aggregate query in the database (supabase-migration-room-balances.sql).
+    // Only members get a balance, same as the client-side sum below.
+    const { data: balanceRows, error: balanceError } = await supabase
+      .rpc('get_room_balances', { p_room_id: roomId })
+
+    if (!balanceError && Array.isArray(balanceRows)) {
+      balanceRows.forEach((r: { user_id: string; total_paid: number | string; total_owed: number | string }) => {
+        if (balanceMap[r.user_id]) {
+          balanceMap[r.user_id].totalPaid = Number(r.total_paid)
+          balanceMap[r.user_id].totalOwed = Number(r.total_owed)
+        }
       })
-    })
+    } else {
+      // Fallback (function not deployed yet): download pending transactions and sum them here.
+      const { data: allPendingTx } = await supabase
+        .from('transactions')
+        .select('*, splits:transaction_splits(*)')
+        .eq('room_id', roomId)
+        .is('settlement_id', null)
+        .order('date', { ascending: false })
+
+      const pendingTx = (allPendingTx as any[]) ?? []
+      pendingTx.forEach((tx: any) => {
+        if (balanceMap[tx.paid_by]) balanceMap[tx.paid_by].totalPaid += tx.amount
+        tx.splits?.forEach((s: any) => {
+          if (balanceMap[s.user_id]) balanceMap[s.user_id].totalOwed += s.amount
+        })
+      })
+    }
 
     const memberBalances = currentMembers.map((m, i) => ({
       user_id: m.user_id,
